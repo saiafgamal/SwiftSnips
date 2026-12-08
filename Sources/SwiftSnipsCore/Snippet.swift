@@ -36,6 +36,14 @@ public struct Snippet: Codable, Hashable, Identifiable, Sendable {
     }
 
     public var hasShell: Bool { variables.contains { $0.kind == .shell } }
+
+    /// Whether typing the trigger expands. A legacy shell snippet is blocked whatever `enabled` says.
+    public enum Availability: String, Equatable, Sendable { case active, disabled, blockedLegacyShell }
+
+    public var availability: Availability {
+        if hasShell { return .blockedLegacyShell }
+        return enabled ? .active : .disabled
+    }
 }
 
 public struct SnippetLibrary: Codable, Sendable {

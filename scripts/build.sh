@@ -2,9 +2,11 @@
 set -euo pipefail
 cd "$(dirname "$0")/.."
 
-xcode_major="$(xcodebuild -version | sed -n 's/^Xcode \([0-9][0-9]*\).*/\1/p')"
-if [ -z "$xcode_major" ] || [ "$xcode_major" -lt 27 ]; then
-  echo "SwiftSnips currently requires full Xcode 27 or newer to build." >&2
+# Swift 6.4 ships with Xcode 27 and its Command Line Tools. Older compilers crash on the app target.
+swift_version="$(xcrun swift --version 2>&1 | sed -n 's/.*Apple Swift version \([0-9][0-9]*\)\.\([0-9][0-9]*\).*/\1 \2/p' | head -n 1)"
+read -r swift_major swift_minor <<<"${swift_version:-0 0}"
+if [ "$swift_major" -lt 6 ] || { [ "$swift_major" -eq 6 ] && [ "$swift_minor" -lt 4 ]; }; then
+  echo "SwiftSnips requires Swift 6.4 or newer (Xcode 27 or its Command Line Tools)." >&2
   exit 1
 fi
 

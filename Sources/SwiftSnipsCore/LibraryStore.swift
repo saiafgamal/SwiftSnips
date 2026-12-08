@@ -5,8 +5,13 @@ public struct LibraryStore: Sendable {
     public var file: URL { folder.appendingPathComponent("snippets.json") }
     public init(folder: URL) { self.folder = folder }
 
+    /// The user's library. A development run can point `SWIFTSNIPS_LIBRARY_DIR` at an absolute
+    /// path to use a scratch library and leave the real one untouched.
     public static var standard: LibraryStore {
-        LibraryStore(folder: FileManager.default.homeDirectoryForCurrentUser
+        if let override = ProcessInfo.processInfo.environment["SWIFTSNIPS_LIBRARY_DIR"], override.hasPrefix("/") {
+            return LibraryStore(folder: URL(fileURLWithPath: override, isDirectory: true))
+        }
+        return LibraryStore(folder: FileManager.default.homeDirectoryForCurrentUser
             .appendingPathComponent("Library/Application Support/SwiftSnips", isDirectory: true))
     }
 
@@ -37,6 +42,13 @@ public struct LibraryStore: Sendable {
                 throw SnippetError.invalid("Library verification failed.")
             }
         }
+    }
+
+    /// The last health report written by the running app, or nil if there is none.
+    public func loadDiagnostics() throws -> Data? {
+        var result: Data?
+        try PrivateFiles.directory(folder, create: false) { fd in result = try PrivateFiles.read("health.json", from: fd) }
+        return result
     }
 
     public func saveDiagnostics(_ data: Data) throws {

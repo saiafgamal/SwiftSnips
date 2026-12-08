@@ -1,8 +1,9 @@
-import XCTest
+import Foundation
+import Testing
 import Darwin
 @testable import SwiftSnipsCore
 
-final class SecurityTests: XCTestCase {
+@Suite struct SecurityTests {
     func withFolder(_ body: (URL, LibraryStore) throws -> Void) throws {
         let folder = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
         defer { try? FileManager.default.removeItem(at: folder) }
@@ -11,120 +12,120 @@ final class SecurityTests: XCTestCase {
         try body(folder, store)
     }
 
-    func testSymlinkLibraryCannotReadOrOverwriteTarget() throws {
+    @Test func testSymlinkLibraryCannotReadOrOverwriteTarget() throws {
         try withFolder { folder, store in
             let victim = folder.appendingPathComponent("unrelated.txt")
             let data = Data("do not change".utf8)
             try data.write(to: victim)
             try FileManager.default.createSymbolicLink(at: store.file, withDestinationURL: victim)
-            XCTAssertThrowsError(try store.load())
-            XCTAssertThrowsError(try store.save(.init(snippets: [])))
-            XCTAssertEqual(try Data(contentsOf: victim), data)
+            #expect(throws: (any Error).self) { try store.load() }
+            #expect(throws: (any Error).self) { try store.save(.init(snippets: [])) }
+            #expect(try Data(contentsOf: victim) == data)
         }
     }
 
-    func testHardLinkedLibraryIsRejected() throws {
+    @Test func testHardLinkedLibraryIsRejected() throws {
         try withFolder { folder, store in
             let victim = folder.appendingPathComponent("other.json")
             try Data("{}".utf8).write(to: victim)
-            XCTAssertEqual(link(victim.path, store.file.path), 0)
-            XCTAssertThrowsError(try store.load())
-            XCTAssertThrowsError(try store.save(.init(snippets: [])))
+            #expect(link(victim.path, store.file.path) == 0)
+            #expect(throws: (any Error).self) { try store.load() }
+            #expect(throws: (any Error).self) { try store.save(.init(snippets: [])) }
         }
     }
 
-    func testFIFOIsRejectedWithoutBlocking() throws {
+    @Test func testFIFOIsRejectedWithoutBlocking() throws {
         try withFolder { _, store in
-            XCTAssertEqual(mkfifo(store.file.path, 0o600), 0)
+            #expect(mkfifo(store.file.path, 0o600) == 0)
             let start = Date()
-            XCTAssertThrowsError(try store.load())
-            XCTAssertLessThan(Date().timeIntervalSince(start), 0.5)
+            #expect(throws: (any Error).self) { try store.load() }
+            #expect(Date().timeIntervalSince(start) < 0.5)
         }
     }
 
-    func testOversizedFileIsRejectedBeforeDecode() throws {
+    @Test func testOversizedFileIsRejectedBeforeDecode() throws {
         try withFolder { _, store in
             FileManager.default.createFile(atPath: store.file.path, contents: Data())
             let handle = try FileHandle(forWritingTo: store.file)
             try handle.truncate(atOffset: 8_000_001)
             try handle.close()
-            XCTAssertThrowsError(try store.load())
+            #expect(throws: (any Error).self) { try store.load() }
         }
     }
 
-    func testSymlinkDirectoryAndBackupsAreRejected() throws {
+    @Test func testSymlinkDirectoryAndBackupsAreRejected() throws {
         try withFolder { folder, store in
             let redirected = folder.appendingPathComponent("redirected")
             try FileManager.default.createSymbolicLink(at: redirected, withDestinationURL: folder)
-            XCTAssertThrowsError(try LibraryStore(folder: redirected).load())
+            #expect(throws: (any Error).self) { try LibraryStore(folder: redirected).load() }
             try store.save(.init(snippets: []))
             let backups = folder.appendingPathComponent("Backups")
             try FileManager.default.createSymbolicLink(at: backups, withDestinationURL: folder)
-            XCTAssertThrowsError(try store.save(.init(snippets: [])))
+            #expect(throws: (any Error).self) { try store.save(.init(snippets: [])) }
         }
     }
 
-    func testDiagnosticSymlinkCannotOverwriteUnrelatedFile() throws {
+    @Test func testDiagnosticSymlinkCannotOverwriteUnrelatedFile() throws {
         try withFolder { folder, store in
             let victim = folder.appendingPathComponent("unrelated.txt")
             try Data("safe".utf8).write(to: victim)
             try FileManager.default.createSymbolicLink(at: folder.appendingPathComponent("health.json"), withDestinationURL: victim)
-            XCTAssertThrowsError(try store.saveDiagnostics(Data("{}".utf8)))
-            XCTAssertEqual(try String(contentsOf: victim, encoding: .utf8), "safe")
+            #expect(throws: (any Error).self) { try store.saveDiagnostics(Data("{}".utf8)) }
+            #expect(try String(contentsOf: victim, encoding: .utf8) == "safe")
         }
     }
 
-    func testControlCharacterPayloadsAndTriggersAreRejected() {
+    @Test func testControlCharacterPayloadsAndTriggersAreRejected() {
         for character in ["\u{0}", "\u{1B}", "\u{7F}"] {
-            XCTAssertThrowsError(try LibraryValidation.validate([.init(trigger: "/x", replacement: "text" + character)]))
+            #expect(throws: (any Error).self) { try LibraryValidation.validate([.init(trigger: "/x", replacement: "text" + character)]) }
         }
-        XCTAssertThrowsError(try LibraryValidation.validate([.init(trigger: "/x\t", replacement: "text")]))
-        XCTAssertNoThrow(try LibraryValidation.validate([.init(trigger: "/x", replacement: "العربية\nSecond\tline")]))
+        #expect(throws: (any Error).self) { try LibraryValidation.validate([.init(trigger: "/x\t", replacement: "text")]) }
+        #expect(throws: Never.self) { try LibraryValidation.validate([.init(trigger: "/x", replacement: "العربية\nSecond\tline")]) }
     }
 
-    func testTerminalsBlockAutomaticCommandSubmission() {
+    @Test func testTerminalsBlockAutomaticCommandSubmission() {
         for app in ["com.apple.Terminal", "dev.warp.Warp-Stable", "com.googlecode.iterm2", "com.mitchellh.ghostty"] {
-            XCTAssertFalse(ExpansionPolicy.allows("echo harmless\n", in: app))
-            XCTAssertFalse(ExpansionPolicy.allows("text\r", in: app))
-            XCTAssertFalse(ExpansionPolicy.allows("text\t", in: app))
-            XCTAssertTrue(ExpansionPolicy.allows("plain text", in: app))
+            #expect(!ExpansionPolicy.allows("echo harmless\n", in: app))
+            #expect(!ExpansionPolicy.allows("text\r", in: app))
+            #expect(!ExpansionPolicy.allows("text\t", in: app))
+            #expect(ExpansionPolicy.allows("plain text", in: app))
         }
-        XCTAssertTrue(ExpansionPolicy.allows("First\nSecond", in: "com.apple.TextEdit"))
+        #expect(ExpansionPolicy.allows("First\nSecond", in: "com.apple.TextEdit"))
     }
 
-    func testRenderedControlsAreBlockedInEveryApp() throws {
+    @Test func testRenderedControlsAreBlockedInEveryApp() throws {
         for control in ["\u{0}", "\u{1B}", "\u{7F}", "\u{85}", "\u{9B}"] {
-            XCTAssertFalse(ExpansionPolicy.allows("text" + control, in: "com.apple.TextEdit"))
-            XCTAssertFalse(ExpansionPolicy.allows(control, in: nil))
+            #expect(!ExpansionPolicy.allows("text" + control, in: "com.apple.TextEdit"))
+            #expect(!ExpansionPolicy.allows(control, in: nil))
         }
         let snippet = Snippet(trigger: "/date", replacement: "{{date}}", variables: [
             .init(name: "date", kind: .date, value: "%Y\u{1B}")
         ])
-        XCTAssertFalse(ExpansionPolicy.allows(try TemplateRenderer.render(snippet), in: "com.apple.TextEdit"))
-        XCTAssertTrue(ExpansionPolicy.allows("العربية\u{200D}\nSecond\tline", in: "com.apple.TextEdit"))
-        XCTAssertFalse(ExpansionPolicy.allows("text\u{2028}", in: "com.apple.Terminal"))
+        #expect(!ExpansionPolicy.allows(try TemplateRenderer.render(snippet), in: "com.apple.TextEdit"))
+        #expect(ExpansionPolicy.allows("العربية\u{200D}\nSecond\tline", in: "com.apple.TextEdit"))
+        #expect(!ExpansionPolicy.allows("text\u{2028}", in: "com.apple.Terminal"))
     }
 
-    func testVariableAndLibraryCountsAreBounded() {
+    @Test func testVariableAndLibraryCountsAreBounded() {
         let variables = (0..<17).map { SnippetVariable(name: "v\($0)", kind: .date, value: "%Y") }
-        XCTAssertThrowsError(try LibraryValidation.validate([.init(trigger: "/x", replacement: "text", variables: variables)]))
-        XCTAssertThrowsError(try LibraryValidation.validate((0..<5_001).map { .init(trigger: "/\($0)", replacement: "x") }))
-        XCTAssertThrowsError(try LibraryValidation.validate([.init(trigger: "/x", replacement: "{{date}}", variables: [
+        #expect(throws: (any Error).self) { try LibraryValidation.validate([.init(trigger: "/x", replacement: "text", variables: variables)]) }
+        #expect(throws: (any Error).self) { try LibraryValidation.validate((0..<5_001).map { .init(trigger: "/\($0)", replacement: "x") }) }
+        #expect(throws: (any Error).self) { try LibraryValidation.validate([.init(trigger: "/x", replacement: "{{date}}", variables: [
             .init(name: "date", kind: .date, value: String(repeating: "a", count: 8_193))
-        ])]))
+        ])]) }
     }
 
-    func testLegacyShellLibraryRoundTripsButCannotExecute() throws {
+    @Test func testLegacyShellLibraryRoundTripsButCannotExecute() throws {
         try withFolder { _, store in
             let snippet = Snippet(trigger: "/shell", replacement: "{{out}}", variables: [
                 .init(name: "out", kind: .shell, value: "arbitrary command")
             ])
             try store.save(.init(snippets: [snippet]))
             let loaded = try store.load().snippets
-            XCTAssertEqual(loaded, [snippet])
-            var matcher = TriggerMatcher(snippets: loaded)
-            XCTAssertNil(matcher.append("/shell"))
-            XCTAssertThrowsError(try TemplateRenderer.render(loaded[0]))
+            #expect(loaded == [snippet])
+            let matcher = Typist(snippets: loaded)
+            #expect(matcher.append("/shell") == nil)
+            #expect(throws: (any Error).self) { try TemplateRenderer.render(loaded[0]) }
         }
     }
 }

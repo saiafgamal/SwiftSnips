@@ -9,7 +9,7 @@ public struct TriggerMatcher: Sendable {
     public init(snippets: [Snippet] = []) { update(snippets) }
 
     public mutating func update(_ snippets: [Snippet]) {
-        self.snippets = snippets.filter { $0.enabled && !$0.hasShell }.sorted { $0.trigger.count > $1.trigger.count }
+        self.snippets = snippets.filter { $0.availability == .active }.sorted { $0.trigger.count > $1.trigger.count }
         maximumLength = self.snippets.map { $0.trigger.count }.max() ?? 0
         reset()
     }

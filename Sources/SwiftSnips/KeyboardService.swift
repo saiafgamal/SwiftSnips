@@ -3,34 +3,55 @@ import Carbon
 import Combine
 import SwiftSnipsCore
 
+/// Watches typing through a session event tap and replaces matched triggers.
+///
+/// State lives in three explicit machines:
+/// - `conditions` → `status` (`ListenerStatus`): what the listener is doing and why.
+/// - `tap` (`Tap`): whether the event tap exists.
+/// - `gate` (`ExpansionGate`): whether an expansion is in flight and which input it is holding.
 @MainActor
 final class KeyboardService: ObservableObject {
-    @Published private(set) var state = "Paused"
-    @Published private(set) var detail = "Turn on expansion when you’re ready."
-    @Published private(set) var enabled = false
+    @Published private(set) var conditions = ListenerConditions(accessibilityGranted: AXIsProcessTrusted(),
+                                                                secureInputActive: IsSecureEventInputEnabled())
+    @Published private(set) var lastOutcome: ExpansionOutcome?
     @Published private(set) var expansions = 0
     @Published private(set) var recoveries = 0
-    @Published private(set) var lastExpansion: Date?
-    @Published private(set) var permissionGranted = AXIsProcessTrusted()
-    @Published private(set) var secureInput = IsSecureEventInputEnabled()
 
-    private var tap: CFMachPort?
-    private var source: CFRunLoopSource?
-    private var timer: Timer?
+    var status: ListenerStatus { ListenerStatus(conditions) }
+    var wantsExpansion: Bool { conditions.wantsExpansion }
+    var detail: String { status.detail(wantsExpansion: wantsExpansion, lastOutcome: lastOutcome) }
+    /// The choice saved by the last Turn on or Pause.
+    static var savedIntent: Bool { UserDefaults.standard.bool(forKey: intentKey) }
+
+    private enum Tap {
+        case detached
+        case attached(port: CFMachPort, source: CFRunLoopSource)
+        case failed
+
+        var state: TapState {
+            switch self {
+            case .detached: .detached
+            case .attached: .attached
+            case .failed: .failed
+            }
+        }
+    }
+
+    private var tap: Tap = .detached { didSet { setConditions { $0.tap = tap.state } } }
+    private var gate = ExpansionGate<CGEvent>()
     private var matcher = TriggerMatcher()
-    private var generation: UInt64 = 0
     private var rendering: Task<Void, Never>?
-    private var queuedEvents: [CGEvent] = []
-    private var injecting = false
-    private var injectionToken: UInt64?
+    private var timer: Timer?
     private let clipboard = ClipboardLease()
     private var lastObserved = Date.distantPast
     private var lastRecovery = Date.distantPast
     private var lastDispatchMilliseconds: Double?
     private var lastInputHoldMilliseconds: Double?
+    private var lastDiagnostics: (signature: Data, writtenAt: Date)?
     private let eventSource = CGEventSource(stateID: .privateState)
     private var observers: [NSObjectProtocol] = []
     private static let eventMarker: Int64 = 0x5357494654534E50
+    private static let intentKey = "expansionEnabled"
 
     init() {
         timer = Timer.scheduledTimer(withTimeInterval: 2, repeats: true) { [weak self] _ in
@@ -49,57 +70,98 @@ final class KeyboardService: ObservableObject {
 
     func update(_ snippets: [Snippet]) { cancelPending(); matcher.update(snippets) }
 
+    // MARK: Intent
+
+    /// Records that the user wants expansion. If Accessibility access is missing,
+    /// the listener attaches by itself as soon as access is granted.
+    func start() { setIntent(true) }
+
+    func stop() {
+        cancelPending()
+        setIntent(false)
+    }
+
+    func shutdown() {
+        cancelPending()
+        replay(gate.abandon())
+        detach()
+        clipboard.restoreNow()
+    }
+
     func requestPermission() {
         let options = ["AXTrustedCheckOptionPrompt": true] as CFDictionary
         _ = AXIsProcessTrustedWithOptions(options)
-        openAccessibility()
-    }
-
-    func openAccessibility() {
         NSWorkspace.shared.open(URL(string: "x-apple.systempreferences:com.apple.preference.security?Privacy_Accessibility")!)
     }
 
-    func start() {
-        permissionGranted = AXIsProcessTrusted()
-        guard permissionGranted else { state = "Permission needed"; detail = "Allow SwiftSnips in Accessibility, then turn on expansion."; return }
-        enabled = true
-        UserDefaults.standard.set(true, forKey: "expansionEnabled")
-        installTap()
+    /// Rebuilds the event tap. Runs on wake, on session switch, when the tap stalls, and on request.
+    func recover() {
+        guard wantsExpansion, !gate.isExpanding else { return }
+        cancelPending()
+        detach()
+        readSystemState()
+        guard conditions.shouldAttachTap, !conditions.secureInputActive else { return }
+        recoveries += 1
+        lastRecovery = Date()
+        attach()
+    }
+
+    private func setIntent(_ wanted: Bool) {
+        UserDefaults.standard.set(wanted, forKey: Self.intentKey)
+        setConditions { $0.wantsExpansion = wanted }
         checkHealth()
     }
 
-    func stop(persist: Bool = true) {
-        enabled = false
-        if persist { UserDefaults.standard.set(false, forKey: "expansionEnabled") }
-        cancelPending()
-        if !injecting { removeTap() }
-        state = "Paused"
-        detail = "Your keyboard input is not being monitored."
+    // MARK: Conditions
+
+    /// Publishes only real changes, so observers are not woken every health check.
+    private func setConditions(_ change: (inout ListenerConditions) -> Void) {
+        var next = conditions
+        change(&next)
+        if next != conditions { conditions = next }
     }
 
-    func shutdown() { stop(persist: false); clipboard.restoreNow() }
-
-    func recover() {
-        guard enabled, !injecting else { return }
-        cancelPending()
-        removeTap()
-        permissionGranted = AXIsProcessTrusted()
-        secureInput = IsSecureEventInputEnabled()
-        guard permissionGranted, !secureInput else { checkHealth(); return }
-        recoveries += 1
-        lastRecovery = Date()
-        installTap()
+    private func readSystemState() {
+        setConditions {
+            $0.accessibilityGranted = AXIsProcessTrusted()
+            $0.secureInputActive = IsSecureEventInputEnabled()
+        }
     }
 
-    private func installTap() {
-        guard tap == nil, enabled else { return }
+    /// Brings the tap in line with `conditions`. Runs every two seconds and after each change of intent.
+    private func checkHealth() {
+        defer { writeDiagnostics() }
+        let wasSecure = conditions.secureInputActive
+        readSystemState()
+        // The tap must outlive an expansion in flight: it is holding the user's typing.
+        guard !gate.isExpanding else { return }
+        guard conditions.shouldAttachTap else { detach(); return }
+        if conditions.secureInputActive { cancelPending(); return }
+        if wasSecure { recover(); return }
+        guard case .attached(let port, _) = tap else { attach(); return }
+        if !CGEvent.tapIsEnabled(tap: port) { recover(); return }
+        // An idle keyboard is healthy. Recover only when the hardware keyboard was used recently
+        // but our callback has not observed a key for several seconds. Hardware state is used so
+        // that keys posted by other apps, which never pass this tap, do not look like a stall.
+        let idle = CGEventSource.secondsSinceLastEventType(.hidSystemState, eventType: .keyDown)
+        if idle < 2, Date().timeIntervalSince(lastObserved) > 8,
+           Date().timeIntervalSince(lastRecovery) > 15,
+           NSWorkspace.shared.frontmostApplication?.processIdentifier != ProcessInfo.processInfo.processIdentifier {
+            recover()
+        }
+    }
+
+    // MARK: Event tap
+
+    private func attach() {
+        if case .attached = tap { return }
         let types: [CGEventType] = [.keyDown, .keyUp, .flagsChanged,
             .leftMouseDown, .leftMouseUp, .rightMouseDown, .rightMouseUp, .otherMouseDown, .otherMouseUp,
             .leftMouseDragged, .rightMouseDragged, .otherMouseDragged, .scrollWheel]
         let mask = types.reduce(CGEventMask(0)) { $0 | (CGEventMask(1) << $1.rawValue) }
         let context = Unmanaged.passUnretained(self).toOpaque()
-        tap = CGEvent.tapCreate(tap: .cgSessionEventTap, place: .headInsertEventTap, options: .defaultTap,
-                               eventsOfInterest: mask, callback: { _, type, event, context in
+        let port = CGEvent.tapCreate(tap: .cgSessionEventTap, place: .headInsertEventTap, options: .defaultTap,
+                                     eventsOfInterest: mask, callback: { _, type, event, context in
             guard let context else { return Unmanaged.passUnretained(event) }
             // This source is installed only on the main run loop.
             let suppress = MainActor.assumeIsolated {
@@ -107,129 +169,115 @@ final class KeyboardService: ObservableObject {
             }
             return suppress ? nil : Unmanaged.passUnretained(event)
         }, userInfo: context)
-        guard let tap else {
-            state = "Listener unavailable"
-            detail = "Check Accessibility and Input Monitoring permissions, then use Recover listener."
+        guard let port, let source = CFMachPortCreateRunLoopSource(kCFAllocatorDefault, port, 0) else {
+            tap = .failed
             return
         }
-        source = CFMachPortCreateRunLoopSource(kCFAllocatorDefault, tap, 0)
         CFRunLoopAddSource(CFRunLoopGetMain(), source, .commonModes)
-        CGEvent.tapEnable(tap: tap, enable: true)
+        CGEvent.tapEnable(tap: port, enable: true)
         lastObserved = Date()
-        state = "Ready"
-        detail = "Expands your shortcuts in other apps."
+        tap = .attached(port: port, source: source)
     }
 
-    private func removeTap() {
-        if let tap { CGEvent.tapEnable(tap: tap, enable: false); CFMachPortInvalidate(tap) }
-        if let source { CFRunLoopRemoveSource(CFRunLoopGetMain(), source, .commonModes) }
-        tap = nil
-        source = nil
+    private func detach() {
+        if case .attached(let port, let source) = tap {
+            CGEvent.tapEnable(tap: port, enable: false)
+            CFMachPortInvalidate(port)
+            CFRunLoopRemoveSource(CFRunLoopGetMain(), source, .commonModes)
+        }
+        if tap.state != .detached { tap = .detached }
     }
 
+    /// Abandons a match that has not pasted yet and forgets the typed prefix.
     private func cancelPending() {
-        generation &+= 1
+        gate.invalidate()
         rendering?.cancel()
         matcher.reset()
     }
 
     private func receive(_ type: CGEventType, _ event: CGEvent) -> Unmanaged<CGEvent>? {
+        let pass = Unmanaged.passUnretained(event)
         if type == .tapDisabledByTimeout || type == .tapDisabledByUserInput {
-            if enabled, let tap, !IsSecureEventInputEnabled(), AXIsProcessTrusted() {
-                CGEvent.tapEnable(tap: tap, enable: true)
+            if wantsExpansion, case .attached(let port, _) = tap, !IsSecureEventInputEnabled(), AXIsProcessTrusted() {
+                CGEvent.tapEnable(tap: port, enable: true)
                 recoveries += 1
             }
             cancelPending()
-            return Unmanaged.passUnretained(event)
+            return pass
         }
-        if event.getIntegerValueField(.eventSourceUserData) == Self.eventMarker { return Unmanaged.passUnretained(event) }
-        if injecting {
-            if let copy = event.copy() { queuedEvents.append(copy) }
+        if event.getIntegerValueField(.eventSourceUserData) == Self.eventMarker { return pass }
+        if gate.isExpanding {
+            // Held input is replayed after the paste so it lands after the expansion.
+            if let copy = event.copy() { _ = gate.hold(copy) }
             return nil
         }
-        guard enabled, !IsSecureEventInputEnabled() else { matcher.reset(); return Unmanaged.passUnretained(event) }
+        guard wantsExpansion, !IsSecureEventInputEnabled() else { matcher.reset(); return pass }
         if type == .leftMouseDown || type == .rightMouseDown || type == .otherMouseDown {
             cancelPending()
-            return Unmanaged.passUnretained(event)
+            return pass
         }
         if type == .flagsChanged {
             if !event.flags.intersection([.maskCommand, .maskControl]).isEmpty { cancelPending() }
-            return Unmanaged.passUnretained(event)
+            return pass
         }
-        guard type == .keyDown else { return Unmanaged.passUnretained(event) }
+        guard type == .keyDown else { return pass }
         lastObserved = Date()
-        generation &+= 1
+        gate.invalidate()
         rendering?.cancel()
         guard NSWorkspace.shared.frontmostApplication?.processIdentifier != ProcessInfo.processInfo.processIdentifier,
               event.flags.intersection([.maskCommand, .maskControl]).isEmpty else {
             matcher.reset()
-            return Unmanaged.passUnretained(event)
+            return pass
         }
         let key = event.getIntegerValueField(.keyboardEventKeycode)
-        if key == 51 { matcher.backspace(); return Unmanaged.passUnretained(event) }
+        if key == 51 { matcher.backspace(); return pass }
         if [36, 48, 53, 76, 115, 116, 117, 119, 121, 123, 124, 125, 126].contains(key) {
             matcher.reset()
-            return Unmanaged.passUnretained(event)
+            return pass
         }
-        guard let text = NSEvent(cgEvent: event)?.characters, let snippet = matcher.append(text) else {
-            return Unmanaged.passUnretained(event)
-        }
-        let token = generation
+        guard let text = NSEvent(cgEvent: event)?.characters, let snippet = matcher.append(text),
+              let token = gate.begin() else { return pass }
         let matchedAt = ProcessInfo.processInfo.systemUptime
         let application = NSWorkspace.shared.frontmostApplication?.processIdentifier
-        injecting = true
-        injectionToken = token
+        // The Task runs after this callback has returned the final trigger key.
         rendering = Task { [weak self] in
-            guard let self else { return }
-            do {
-                let output = try TemplateRenderer.render(snippet)
-                guard ExpansionPolicy.allows(output, in: NSWorkspace.shared.frontmostApplication?.bundleIdentifier) else {
-                    self.finishInjection(token: token)
-                    self.state = "Expansion blocked"
-                    self.detail = "This expansion contains unsafe control characters, or multiline text in a terminal app."
-                    return
-                }
-                guard !Task.isCancelled, self.generation == token, self.enabled,
-                      NSWorkspace.shared.frontmostApplication?.processIdentifier == application else {
-                    self.finishInjection(token: token)
-                    return
-                }
-                self.injecting = true
-                self.injectionToken = token
-                await self.insert(output, replacing: snippet.trigger, application: application, token: token,
-                                  matchedAt: matchedAt)
-            } catch {
-                self.finishInjection(token: token)
-                if !Task.isCancelled {
-                    self.state = "Expansion failed"
-                    self.detail = error.localizedDescription
-                }
-            }
+            await self?.expand(snippet, token: token, application: application, matchedAt: matchedAt)
         }
-        return Unmanaged.passUnretained(event)
+        return pass
     }
 
-    private func insert(_ text: String, replacing trigger: String, application: pid_t?, token: UInt64,
-                        matchedAt: TimeInterval) async {
-        let holdStarted = ProcessInfo.processInfo.systemUptime
-        // This Task runs after the event-tap callback returns the final trigger key.
-        // Post deletion and paste in order on the same event stream, without sleeps
-        // between them. Shell execution is not supported.
-        guard enabled, !Task.isCancelled, !IsSecureEventInputEnabled(),
-              NSWorkspace.shared.frontmostApplication?.processIdentifier == application else {
-            finishInjection(token: token)
-            return
+    // MARK: Expansion
+
+    /// The only place an expansion ends: it always releases the gate, then records the outcome.
+    private func expand(_ snippet: Snippet, token: UInt64, application: pid_t?, matchedAt: TimeInterval) async {
+        let outcome = await paste(snippet, token: token, application: application, matchedAt: matchedAt)
+        finishExpansion(token)
+        guard let outcome else { return }
+        lastOutcome = outcome
+        if case .expanded = outcome {
+            expansions += 1
+            clipboard.restoreAfterPaste()
         }
+    }
+
+    /// Returns nil when the expansion was abandoned because the user moved on.
+    private func paste(_ snippet: Snippet, token: UInt64, application: pid_t?,
+                       matchedAt: TimeInterval) async -> ExpansionOutcome? {
+        let holdStarted = ProcessInfo.processInfo.systemUptime
+        let text: String
+        do { text = try TemplateRenderer.render(snippet) }
+        catch { return .failed(trigger: snippet.trigger, reason: error.localizedDescription) }
+        guard ExpansionPolicy.allows(text, in: NSWorkspace.shared.frontmostApplication?.bundleIdentifier) else {
+            return .blocked(trigger: snippet.trigger)
+        }
+        guard !Task.isCancelled, gate.isCurrent(token), wantsExpansion, !IsSecureEventInputEnabled(),
+              NSWorkspace.shared.frontmostApplication?.processIdentifier == application else { return nil }
         if !text.isEmpty {
             do { try clipboard.write(text) }
-            catch {
-                finishInjection(token: token)
-                state = "Expansion failed"
-                detail = error.localizedDescription
-                return
-            }
+            catch { return .failed(trigger: snippet.trigger, reason: error.localizedDescription) }
         }
-        for _ in trigger {
+        // Post deletion and paste in order on the same event stream, without sleeps between them.
+        for _ in snippet.trigger {
             postKey(51, down: true)
             postKey(51, down: false)
         }
@@ -242,12 +290,7 @@ final class KeyboardService: ObservableObject {
         // delayed lease and must never extend the time we hold subsequent typing.
         if !text.isEmpty { try? await Task.sleep(for: .milliseconds(20)) }
         lastInputHoldMilliseconds = (ProcessInfo.processInfo.systemUptime - holdStarted) * 1000
-        expansions += 1
-        lastExpansion = Date()
-        finishInjection(token: token)
-        state = "Ready"
-        detail = "Expanded \(trigger)."
-        if !text.isEmpty { clipboard.restoreAfterPaste() }
+        return .expanded(trigger: snippet.trigger)
     }
 
     private func postKey(_ key: CGKeyCode, down: Bool, flags: CGEventFlags = []) {
@@ -257,77 +300,47 @@ final class KeyboardService: ObservableObject {
         event?.post(tap: .cgSessionEventTap)
     }
 
-    private func finishInjection(token: UInt64) {
-        guard injecting, injectionToken == token else { return }
-        injecting = false
-        injectionToken = nil
-        let queued = queuedEvents
-        queuedEvents.removeAll(keepingCapacity: true)
-        for event in queued {
+    private func finishExpansion(_ token: UInt64) {
+        guard let held = gate.finish(token) else { return }
+        replay(held)
+        if !conditions.shouldAttachTap { detach() }
+    }
+
+    private func replay(_ held: [CGEvent]) {
+        for event in held {
             // Replayed user input must still be eligible for subsequent triggers.
             event.setIntegerValueField(.eventSourceUserData, value: Self.eventMarker + 1)
             event.post(tap: .cgSessionEventTap)
         }
-        if !enabled { removeTap() }
     }
 
-    private func checkHealth() {
-        defer { writeDiagnostics() }
-        permissionGranted = AXIsProcessTrusted()
-        let wasSecure = secureInput
-        secureInput = IsSecureEventInputEnabled()
-        guard enabled else {
-            if !permissionGranted {
-                state = "Permission needed"
-                detail = "Allow this installed copy of SwiftSnips in Accessibility."
-            } else if state == "Permission needed" {
-                state = "Paused"
-                detail = "Accessibility is ready. Turn on expansion when you’re ready."
-            }
-            return
-        }
-        guard permissionGranted else {
-            if !injecting { removeTap() }
-            state = "Permission needed"
-            detail = "Restore Accessibility access to resume expansion."
-            return
-        }
-        if secureInput {
-            cancelPending()
-            state = "Secure Input"
-            detail = "macOS is protecting a sensitive field. Expansion resumes when it closes."
-            return
-        }
-        if wasSecure { recover(); return }
-        if tap == nil { installTap(); return }
-        if let tap, !CGEvent.tapIsEnabled(tap: tap) { recover(); return }
-        // An idle keyboard is healthy. Recover only when recent keyboard activity is
-        // visible to macOS but our callback has not observed it for several seconds.
-        let idle = CGEventSource.secondsSinceLastEventType(.combinedSessionState, eventType: .keyDown)
-        if !injecting, idle < 2, Date().timeIntervalSince(lastObserved) > 8,
-           Date().timeIntervalSince(lastRecovery) > 15,
-           NSWorkspace.shared.frontmostApplication?.processIdentifier != ProcessInfo.processInfo.processIdentifier {
-            recover()
-        }
-    }
+    // MARK: Diagnostics
 
+    /// Writes `health.json` when something changed, and at least every 30 seconds as a heartbeat.
     private func writeDiagnostics() {
         let folder = LibraryStore.standard.folder
         guard FileManager.default.fileExists(atPath: folder.path) else { return }
-        var status: [String: Any] = [
-            "updatedAt": ISO8601DateFormatter().string(from: Date()),
+        var listenerEnabled = false
+        if case .attached(let port, _) = tap { listenerEnabled = CGEvent.tapIsEnabled(tap: port) }
+        var report: [String: Any] = [
             "processID": ProcessInfo.processInfo.processIdentifier,
             "bundlePath": Bundle.main.bundleURL.path,
             "build": Bundle.main.object(forInfoDictionaryKey: "CFBundleVersion") as? String ?? "unknown",
-            "enabled": enabled, "state": state, "accessibility": permissionGranted,
-            "secureInput": secureInput, "listenerAttached": tap != nil,
-            "listenerEnabled": tap.map { CGEvent.tapIsEnabled(tap: $0) } ?? false,
-            "expansions": expansions, "recoveries": recoveries, "injectionInProgress": injecting
+            "status": status.rawValue, "state": status.title,
+            "enabled": wantsExpansion, "accessibility": conditions.accessibilityGranted,
+            "secureInput": conditions.secureInputActive, "listenerAttached": tap.state == .attached,
+            "listenerEnabled": listenerEnabled,
+            "expansions": expansions, "recoveries": recoveries, "injectionInProgress": gate.isExpanding
         ]
-        status["lastDispatchMilliseconds"] = lastDispatchMilliseconds
-        status["lastInputHoldMilliseconds"] = lastInputHoldMilliseconds
-        if let data = try? JSONSerialization.data(withJSONObject: status, options: [.prettyPrinted, .sortedKeys]) {
+        report["lastOutcome"] = lastOutcome?.code
+        report["lastDispatchMilliseconds"] = lastDispatchMilliseconds
+        report["lastInputHoldMilliseconds"] = lastInputHoldMilliseconds
+        guard let signature = try? JSONSerialization.data(withJSONObject: report, options: [.sortedKeys]) else { return }
+        if let last = lastDiagnostics, last.signature == signature, Date().timeIntervalSince(last.writtenAt) < 30 { return }
+        report["updatedAt"] = ISO8601DateFormatter().string(from: Date())
+        if let data = try? JSONSerialization.data(withJSONObject: report, options: [.prettyPrinted, .sortedKeys]) {
             try? LibraryStore.standard.saveDiagnostics(data)
+            lastDiagnostics = (signature, Date())
         }
     }
 }
