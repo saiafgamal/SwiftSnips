@@ -29,6 +29,7 @@ struct LibraryView: View {
                                     .frame(maxWidth: .infinity, alignment: .leading)
                                     .padding(.horizontal, 12)
                                     .background(model.selectedID == snippet.id ? Color.accentColor.opacity(0.18) : .clear)
+                                    .contentShape(Rectangle())
                             }
                             .buttonStyle(.plain)
                             .accessibilityAddTraits(model.selectedID == snippet.id ? .isSelected : [])
