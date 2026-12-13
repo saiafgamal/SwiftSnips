@@ -227,6 +227,92 @@ extension ExpansionGateTests {
         session.commit(.delete(two.id))
         #expect(session.selectedID == one.id)
     }
+
+    @Test func filterNarrowsVisibleSnippetsAndResetsUnsavedFilterWhenEmpty() {
+        let disabled = Snippet(trigger: "/off", replacement: "Off", enabled: false)
+        let shell = Snippet(trigger: "/sh", replacement: "{{x}}", variables: [.init(name: "x", kind: .shell, value: "id")])
+        var session = LibrarySession(snippets: [one, disabled, shell])
+        #expect(session.activeCount == 1)
+        #expect(session.inactiveCount == 2)
+
+        session.setFilter(.inactive)
+        #expect(session.visible == [disabled, shell])
+        #expect(session.selectedID == disabled.id)
+
+        session.setFilter(.active)
+        #expect(session.visible == [one])
+        #expect(session.selectedID == one.id)
+
+        var edited = one
+        edited.replacement = "Updated"
+        session.edit(edited)
+        session.setFilter(.unsaved)
+        #expect(session.visible == [one])
+        #expect(session.unsavedCount == 1)
+
+        session.commit(.save(one.id))
+        #expect(session.filter == .all)
+        #expect(session.selectedID == one.id)
+    }
+
+    @Test func discardingDraftRevertsEditsAndExitsEmptyUnsavedFilter() {
+        var session = LibrarySession(snippets: [one, two])
+        var edited = one
+        edited.replacement = "Temporary"
+        session.edit(edited)
+        session.setFilter(.unsaved)
+        #expect(session.visible == [one])
+
+        session.discardDraft(one.id)
+        #expect(!session.hasUnsavedChanges)
+        #expect(session.working(one.id) == one)
+        #expect(session.status(of: one.id) == .clean)
+        #expect(session.filter == .all)
+    }
+
+    @Test func duplicatingGeneratesUniqueTriggersAndResetsFilter() throws {
+        var session = LibrarySession(snippets: [one, Snippet(trigger: "/one-copy", replacement: "Old")])
+        session.setFilter(.inactive)
+        let copy = try #require(session.duplicatedSnippet(from: one.id))
+        #expect(copy.id != one.id)
+        #expect(copy.trigger == "/one-copy2")
+        #expect(copy.replacement == one.replacement)
+
+        session.commit(.add(copy))
+        #expect(session.filter == .all)
+        #expect(session.selectedID == copy.id)
+    }
+
+    @Test func selectAdjacentStepsThroughVisibleSnippetsAndClamps() {
+        let three = Snippet(trigger: "/three", replacement: "Third")
+        var session = LibrarySession(snippets: [one, two, three])
+        #expect(session.selectedID == one.id)
+        session.selectAdjacent(offset: -1)
+        #expect(session.selectedID == one.id)
+        session.selectAdjacent(offset: 1)
+        #expect(session.selectedID == two.id)
+        session.selectAdjacent(offset: 1)
+        #expect(session.selectedID == three.id)
+        session.selectAdjacent(offset: 1)
+        #expect(session.selectedID == three.id)
+    }
+
+    @Test func validationErrorFlagsInvalidDraftsLive() {
+        var session = LibrarySession(snippets: [one, two])
+        #expect(session.validationError(for: one.id) == nil)
+        #expect(!session.canSave(one.id))
+
+        var duplicate = one
+        duplicate.trigger = two.trigger
+        session.edit(duplicate)
+        #expect(session.validationError(for: one.id)?.contains("Duplicate trigger") == true)
+        #expect(!session.canSave(one.id))
+
+        duplicate.trigger = "/one-updated"
+        session.edit(duplicate)
+        #expect(session.validationError(for: one.id) == nil)
+        #expect(session.canSave(one.id))
+    }
 }
 
 @Suite struct SnippetAvailabilityTests {
@@ -236,5 +322,15 @@ extension ExpansionGateTests {
         #expect(Snippet(trigger: "/a", replacement: "x", enabled: false).availability == .disabled)
         #expect(Snippet(trigger: "/a", replacement: "{{out}}", variables: [shell]).availability == .blockedLegacyShell)
         #expect(Snippet(trigger: "/a", replacement: "{{out}}", variables: [shell], enabled: false).availability == .blockedLegacyShell)
+    }
+
+    @Test func suffixMatcherPicksLongestActiveTrigger() {
+        let short = Snippet(trigger: "/e", replacement: "short")
+        let long = Snippet(trigger: "/em", replacement: "long")
+        let disabled = Snippet(trigger: "/email", replacement: "off", enabled: false)
+        let all = [short, long, disabled]
+        #expect(TriggerMatcher.matchSuffix(in: "hello /em", snippets: all)?.id == long.id)
+        #expect(TriggerMatcher.matchSuffix(in: "hello /email", snippets: all) == nil)
+        #expect(TriggerMatcher.matchSuffix(in: "", snippets: all) == nil)
     }
 }

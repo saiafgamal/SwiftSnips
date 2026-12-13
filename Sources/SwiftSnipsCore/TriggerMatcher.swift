@@ -32,4 +32,13 @@ public struct TriggerMatcher: Sendable {
         }
         return nil
     }
+
+    /// Matches the longest active trigger at the end of `text`, for in-app preview sandboxes.
+    public static func matchSuffix(in text: String, snippets: [Snippet]) -> Snippet? {
+        guard !text.isEmpty else { return nil }
+        return snippets
+            .filter { $0.availability == .active }
+            .sorted { $0.trigger.count > $1.trigger.count }
+            .first { text.hasSuffix($0.trigger) }
+    }
 }

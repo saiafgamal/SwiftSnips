@@ -71,10 +71,15 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSWind
             let controller = NSHostingController(rootView: root)
             let created = NSWindow(contentViewController: controller)
             created.title = "SwiftSnips"
-            created.styleMask = [.titled, .closable, .miniaturizable, .resizable]
-            created.contentMinSize = NSSize(width: 820, height: 590)
-            created.setContentSize(NSSize(width: 980, height: 720))
-            created.titlebarAppearsTransparent = false
+            created.styleMask = [.titled, .closable, .miniaturizable, .resizable, .fullSizeContentView]
+            created.contentMinSize = NSSize(width: 860, height: 580)
+            created.setContentSize(NSSize(width: 1040, height: 700))
+            created.titlebarAppearsTransparent = true
+            created.titleVisibility = .hidden
+            created.toolbar = NSToolbar(identifier: "SwiftSnipsHeader")
+            created.toolbar?.showsBaselineSeparator = false
+            created.toolbarStyle = .unified
+            created.isMovableByWindowBackground = false
             created.isReleasedWhenClosed = false
             created.delegate = self
             created.center()
@@ -145,6 +150,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSWind
     }
 
     @objc private func recoverListener() { model.keyboard.recover() }
+    @objc private func focusSearch() { model.focusSearch() }
 
     private func mainMenu() -> NSMenu {
         let menu = NSMenu()
@@ -155,6 +161,14 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSWind
         submenu.addItem(withTitle: "Quit SwiftSnips", action: #selector(NSApplication.terminate(_:)), keyEquivalent: "q")
         appMenu.submenu = submenu
         menu.addItem(appMenu)
+
+        let fileItem = NSMenuItem()
+        fileItem.title = "File"
+        let file = NSMenu(title: "File")
+        file.addItem(withTitle: "Close Window", action: #selector(NSWindow.performClose(_:)), keyEquivalent: "w")
+        fileItem.submenu = file
+        menu.addItem(fileItem)
+
         let editItem = NSMenuItem()
         editItem.title = "Edit"
         let edit = NSMenu(title: "Edit")
@@ -165,6 +179,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSWind
         edit.addItem(withTitle: "Copy", action: #selector(NSText.copy(_:)), keyEquivalent: "c")
         edit.addItem(withTitle: "Paste", action: #selector(NSText.paste(_:)), keyEquivalent: "v")
         edit.addItem(withTitle: "Select All", action: #selector(NSText.selectAll(_:)), keyEquivalent: "a")
+        edit.addItem(.separator())
+        let find = edit.addItem(withTitle: "Find Shortcut…", action: #selector(focusSearch), keyEquivalent: "f")
+        find.target = self
         editItem.submenu = edit
         menu.addItem(editItem)
         return menu
