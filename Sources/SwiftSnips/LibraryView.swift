@@ -38,9 +38,9 @@ struct LibraryView: View {
                 .id(session.search)
                 Divider()
                 HStack {
-                    Button(action: model.add) { Image(systemName: "plus") }.help("New snippet")
+                    Button(action: model.add) { Image(systemName: "plus").frame(width: 24, height: 24).contentShape(Rectangle()) }.help("New snippet")
                         .disabled(model.availability != .ready)
-                    Button { if let id = session.selectedID { model.requestDelete(id) } } label: { Image(systemName: "minus") }
+                    Button { if let id = session.selectedID { model.requestDelete(id) } } label: { Image(systemName: "minus").frame(width: 24, height: 24).contentShape(Rectangle()) }
                         .disabled(session.selectedID == nil).help("Delete selected snippet")
                     Spacer()
                 }.buttonStyle(.borderless).padding(12)
