@@ -1,7 +1,7 @@
 #!/bin/bash
 # Builds and installs SwiftSnips into /Applications, but only from a clean checkout
 # that matches origin/main exactly. The installed app can then never run code that
-# is not on GitHub.
+# is not on GitHub. The build is moved, not copied, so only one SwiftSnips.app exists.
 set -euo pipefail
 cd "$(dirname "$0")/.."
 
@@ -25,7 +25,7 @@ if pgrep -f "$app/Contents/MacOS/SwiftSnips" >/dev/null; then
   exit 1
 fi
 rm -rf "$app.new"
-ditto dist/SwiftSnips.app "$app.new"
+mv dist/SwiftSnips.app "$app.new"
 rm -rf "$app"
 mv "$app.new" "$app"
 open "$app"
