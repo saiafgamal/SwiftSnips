@@ -50,6 +50,13 @@ import Testing
         #expect(ListenerStatus.allCases.filter(\.needsAttention) == [.permissionNeeded, .listenerUnavailable])
         #expect(ExpansionOutcome.failed(trigger: "/x", reason: "secret").code == "failed")
     }
+
+    @Test func secureInputDetailNamesOwningAppWhenKnown() {
+        let generic = ListenerStatus.secureInput.detail(wantsExpansion: true, lastOutcome: nil)
+        #expect(generic.contains("sensitive field"))
+        let named = ListenerStatus.secureInput.detail(wantsExpansion: true, lastOutcome: nil, secureInputApp: "Google Chrome")
+        #expect(named.contains("Google Chrome"))
+    }
 }
 
 @Suite struct ExpansionGateTests {

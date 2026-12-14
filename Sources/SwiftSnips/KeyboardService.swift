@@ -1,6 +1,8 @@
 import AppKit
 import Carbon
 import Combine
+import Darwin
+import IOKit
 import SwiftSnipsCore
 
 /// Watches typing through a session event tap and replaces matched triggers.
@@ -16,10 +18,12 @@ final class KeyboardService: ObservableObject {
     @Published private(set) var lastOutcome: ExpansionOutcome?
     @Published private(set) var expansions = 0
     @Published private(set) var recoveries = 0
+    @Published private(set) var secureInputApp: String?
+    @Published private(set) var secureInputPID: pid_t?
 
     var status: ListenerStatus { ListenerStatus(conditions) }
     var wantsExpansion: Bool { conditions.wantsExpansion }
-    var detail: String { status.detail(wantsExpansion: wantsExpansion, lastOutcome: lastOutcome) }
+    var detail: String { status.detail(wantsExpansion: wantsExpansion, lastOutcome: lastOutcome, secureInputApp: secureInputApp) }
     /// The choice saved by the last Turn on or Pause.
     static var savedIntent: Bool { UserDefaults.standard.bool(forKey: intentKey) }
 
@@ -122,10 +126,38 @@ final class KeyboardService: ObservableObject {
     }
 
     private func readSystemState() {
+        let secure = IsSecureEventInputEnabled()
+        let owner = secure ? Self.currentSecureInputOwner() : nil
+        if secureInputApp != owner?.name { secureInputApp = owner?.name }
+        if secureInputPID != owner?.pid { secureInputPID = owner?.pid }
         setConditions {
             $0.accessibilityGranted = AXIsProcessTrusted()
-            $0.secureInputActive = IsSecureEventInputEnabled()
+            $0.secureInputActive = secure
         }
+    }
+
+    private static func currentSecureInputOwner() -> (pid: pid_t, name: String)? {
+        let root = IORegistryGetRootEntry(kIOMainPortDefault)
+        guard root != 0 else { return nil }
+        defer { IOObjectRelease(root) }
+        guard let property = IORegistryEntryCreateCFProperty(root, "IOConsoleUsers" as CFString, kCFAllocatorDefault, 0)?.takeRetainedValue(),
+              let users = property as? [[String: Any]] else { return nil }
+        for user in users {
+            guard let pidValue = user["kCGSSessionSecureInputPID"] as? NSNumber else { continue }
+            let pid = pid_t(pidValue.int32Value)
+            guard pid > 0 else { continue }
+            if let appName = NSRunningApplication(processIdentifier: pid)?.localizedName, !appName.isEmpty {
+                return (pid, appName)
+            }
+            var buffer = [CChar](repeating: 0, count: 256)
+            let length = proc_name(pid, &buffer, UInt32(buffer.count))
+            if length > 0 {
+                let name = String(decoding: buffer.prefix(Int(length)).map { UInt8(bitPattern: $0) }, as: UTF8.self)
+                if !name.isEmpty { return (pid, name) }
+            }
+            return (pid, "PID \(pid)")
+        }
+        return nil
     }
 
     /// Brings the tap in line with `conditions`. Runs every two seconds and after each change of intent.
@@ -335,6 +367,8 @@ final class KeyboardService: ObservableObject {
         report["lastOutcome"] = lastOutcome?.code
         report["lastDispatchMilliseconds"] = lastDispatchMilliseconds
         report["lastInputHoldMilliseconds"] = lastInputHoldMilliseconds
+        report["secureInputApp"] = secureInputApp
+        report["secureInputPID"] = secureInputPID.map { Int($0) }
         guard let signature = try? JSONSerialization.data(withJSONObject: report, options: [.sortedKeys]) else { return }
         if let last = lastDiagnostics, last.signature == signature, Date().timeIntervalSince(last.writtenAt) < 30 { return }
         report["updatedAt"] = ISO8601DateFormatter().string(from: Date())

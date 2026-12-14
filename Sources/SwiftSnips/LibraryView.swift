@@ -16,7 +16,7 @@ struct LibraryView: View {
         VStack(spacing: 0) {
             TopChromeBar(model: model, keyboard: keyboard)
 
-            if keyboard.status.needsAttention {
+            if keyboard.status.needsAttention || keyboard.status == .secureInput {
                 AttentionCallout(keyboard: keyboard)
                     .padding(.horizontal, 14)
                     .padding(.bottom, 10)
@@ -140,11 +140,13 @@ private struct TopChromeBar: View {
         }()
         let label: String = {
             switch status {
-            case .ready: "Active"
-            case .paused: "Paused"
-            case .secureInput: "Secure Input"
-            case .permissionNeeded: "Permission Needed"
-            case .listenerUnavailable: "Recover Listener"
+            case .ready: return "Active"
+            case .paused: return "Paused"
+            case .secureInput:
+                if let app = keyboard.secureInputApp { return "Secure Input · \(app)" }
+                return "Secure Input"
+            case .permissionNeeded: return "Permission Needed"
+            case .listenerUnavailable: return "Recover Listener"
             }
         }()
 
@@ -319,13 +321,23 @@ private struct AttentionCallout: View {
 
     var body: some View {
         let status = keyboard.status
+        let isSecure = status == .secureInput
+        let accent: Color = isSecure ? .blue : .orange
+        let heading: String = {
+            if isSecure, let app = keyboard.secureInputApp {
+                if let pid = keyboard.secureInputPID { return "Paused by Secure Input — \(app) (PID \(pid))" }
+                return "Paused by Secure Input — \(app)"
+            }
+            return status.title
+        }()
+
         HStack(spacing: 12) {
-            Image(systemName: "exclamationmark.triangle.fill")
+            Image(systemName: isSecure ? "lock.fill" : "exclamationmark.triangle.fill")
                 .font(.system(size: 14))
-                .foregroundStyle(.orange)
+                .foregroundStyle(accent)
 
             VStack(alignment: .leading, spacing: 1.5) {
-                Text(status.title)
+                Text(heading)
                     .font(.system(size: 12.5, weight: .semibold))
                 Text(keyboard.detail)
                     .font(.system(size: 11.5))
@@ -338,7 +350,7 @@ private struct AttentionCallout: View {
                 Button("Allow Accessibility", action: keyboard.requestPermission)
                     .buttonStyle(.borderedProminent)
                     .controlSize(.small)
-            } else {
+            } else if status == .listenerUnavailable {
                 Button("Recover Listener", action: keyboard.recover)
                     .buttonStyle(.borderedProminent)
                     .controlSize(.small)
@@ -348,11 +360,11 @@ private struct AttentionCallout: View {
         .padding(.vertical, 10)
         .background(
             RoundedRectangle(cornerRadius: 11, style: .continuous)
-                .fill(Color.orange.opacity(colorScheme == .dark ? 0.13 : 0.09))
+                .fill(accent.opacity(colorScheme == .dark ? 0.13 : 0.09))
         )
         .overlay(
             RoundedRectangle(cornerRadius: 11, style: .continuous)
-                .strokeBorder(Color.orange.opacity(0.32), lineWidth: 1)
+                .strokeBorder(accent.opacity(0.32), lineWidth: 1)
         )
     }
 }

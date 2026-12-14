@@ -130,7 +130,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSWind
     func menuNeedsUpdate(_ menu: NSMenu) {
         let keyboard = model.keyboard
         menu.removeAllItems()
-        menu.addItem(withTitle: keyboard.status.title, action: nil, keyEquivalent: "").isEnabled = false
+        let statusTitle: String = {
+            if keyboard.status == .secureInput, let app = keyboard.secureInputApp {
+                return "Secure Input (\(app))"
+            }
+            return keyboard.status.title
+        }()
+        menu.addItem(withTitle: statusTitle, action: nil, keyEquivalent: "").isEnabled = false
         menu.addItem(.separator())
         menu.addItem(withTitle: "Open snippet library…", action: #selector(showWindow), keyEquivalent: "").target = self
         menu.addItem(withTitle: keyboard.wantsExpansion ? "Pause expansion" : "Turn on expansion",

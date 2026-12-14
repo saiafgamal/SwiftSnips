@@ -50,13 +50,18 @@ public enum ListenerStatus: String, Equatable, Sendable, CaseIterable {
     /// True when the user has to act before expansion can work.
     public var needsAttention: Bool { self == .permissionNeeded || self == .listenerUnavailable }
 
-    public func detail(wantsExpansion: Bool, lastOutcome: ExpansionOutcome?) -> String {
+    public func detail(wantsExpansion: Bool, lastOutcome: ExpansionOutcome?, secureInputApp: String? = nil) -> String {
         switch self {
         case .permissionNeeded:
             wantsExpansion ? "Allow SwiftSnips in Accessibility. Expansion resumes as soon as access is granted."
                            : "Allow SwiftSnips in Accessibility, then turn on expansion."
         case .paused: "Your keyboard input is not being monitored. Turn on expansion when you’re ready."
-        case .secureInput: "macOS is protecting a sensitive field. Expansion resumes when it closes."
+        case .secureInput:
+            if let app = secureInputApp, !app.isEmpty {
+                "\(app) is holding macOS Secure Input open. Unfocus its password field or close it to resume."
+            } else {
+                "macOS is protecting a sensitive field. Expansion resumes when it closes."
+            }
         case .listenerUnavailable: "Check Accessibility and Input Monitoring permissions, then use Recover listener."
         case .ready: lastOutcome?.summary ?? "Expands your shortcuts in other apps."
         }
