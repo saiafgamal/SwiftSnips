@@ -267,62 +267,155 @@ final class KeyboardService: ObservableObject {
             matcher.reset()
             return pass
         }
-        guard let text = NSEvent(cgEvent: event)?.characters, let snippet = matcher.append(text),
-              let token = gate.begin() else { return pass }
-        let matchedAt = ProcessInfo.processInfo.systemUptime
-        let application = NSWorkspace.shared.frontmostApplication?.processIdentifier
-        // The Task runs after this callback has returned the final trigger key.
-        rendering = Task { [weak self] in
-            await self?.expand(snippet, token: token, application: application, matchedAt: matchedAt)
+        guard let text = NSEvent(cgEvent: event)?.characters, let snippet = matcher.append(text) else { return pass }
+        let application = NSWorkspace.shared.frontmostApplication
+        let rendered: String
+        do {
+            rendered = try TemplateRenderer.render(snippet)
+        } catch {
+            lastOutcome = .failed(trigger: snippet.trigger, reason: error.localizedDescription)
+            return pass
         }
-        return pass
+        guard ExpansionPolicy.allows(rendered, in: application?.bundleIdentifier) else {
+            lastOutcome = .blocked(trigger: snippet.trigger)
+            return pass
+        }
+        let canSuppress = text.count == 1 && event.flags.intersection([.maskAlternate, .maskControl, .maskCommand]).isEmpty
+        let plan = ExpansionPlan(
+            triggerLength: snippet.trigger.count,
+            triggeringKeyCharacters: text.count,
+            canSuppressTriggeringKey: canSuppress,
+            hasReplacement: !rendered.isEmpty
+        )
+        guard let token = gate.begin() else { return pass }
+        let suppressedEvent = plan.suppressTriggeringKey ? event.copy() : nil
+        let matchedAt = ProcessInfo.processInfo.systemUptime
+        let pid = application?.processIdentifier
+        rendering = Task { [weak self] in
+            await self?.expand(
+                trigger: snippet.trigger,
+                text: rendered,
+                plan: plan,
+                suppressedEvent: suppressedEvent,
+                token: token,
+                application: pid,
+                matchedAt: matchedAt
+            )
+        }
+        return plan.suppressTriggeringKey ? nil : pass
     }
 
     // MARK: Expansion
 
     /// The only place an expansion ends: it always releases the gate, then records the outcome.
-    private func expand(_ snippet: Snippet, token: UInt64, application: pid_t?, matchedAt: TimeInterval) async {
-        let outcome = await paste(snippet, token: token, application: application, matchedAt: matchedAt)
+    private func expand(
+        trigger: String,
+        text: String,
+        plan: ExpansionPlan,
+        suppressedEvent: CGEvent?,
+        token: UInt64,
+        application: pid_t?,
+        matchedAt: TimeInterval
+    ) async {
+        let outcome = await paste(
+            trigger: trigger,
+            text: text,
+            plan: plan,
+            suppressedEvent: suppressedEvent,
+            token: token,
+            application: application,
+            matchedAt: matchedAt
+        )
         finishExpansion(token)
-        guard let outcome else { return }
+        guard let outcome else {
+            clipboard.restoreNow()
+            return
+        }
         lastOutcome = outcome
         if case .expanded = outcome {
             expansions += 1
             clipboard.restoreAfterPaste()
+        } else {
+            clipboard.restoreNow()
         }
     }
 
     /// Returns nil when the expansion was abandoned because the user moved on.
-    private func paste(_ snippet: Snippet, token: UInt64, application: pid_t?,
-                       matchedAt: TimeInterval) async -> ExpansionOutcome? {
+    private func paste(
+        trigger: String,
+        text: String,
+        plan: ExpansionPlan,
+        suppressedEvent: CGEvent?,
+        token: UInt64,
+        application: pid_t?,
+        matchedAt: TimeInterval
+    ) async -> ExpansionOutcome? {
         let holdStarted = ProcessInfo.processInfo.systemUptime
-        let text: String
-        do { text = try TemplateRenderer.render(snippet) }
-        catch { return .failed(trigger: snippet.trigger, reason: error.localizedDescription) }
-        guard ExpansionPolicy.allows(text, in: NSWorkspace.shared.frontmostApplication?.bundleIdentifier) else {
-            return .blocked(trigger: snippet.trigger)
+        func canContinue() -> Bool {
+            !Task.isCancelled
+                && gate.isCurrent(token)
+                && wantsExpansion
+                && !IsSecureEventInputEnabled()
+                && NSWorkspace.shared.frontmostApplication?.processIdentifier == application
         }
-        guard !Task.isCancelled, gate.isCurrent(token), wantsExpansion, !IsSecureEventInputEnabled(),
-              NSWorkspace.shared.frontmostApplication?.processIdentifier == application else { return nil }
+        func restoreSuppressedKey() {
+            guard let suppressedEvent else { return }
+            suppressedEvent.setIntegerValueField(.eventSourceUserData, value: Self.eventMarker)
+            suppressedEvent.post(tap: .cgSessionEventTap)
+        }
+
+        guard canContinue() else {
+            restoreSuppressedKey()
+            return nil
+        }
+
+        // Write clipboard before backspacing so macOS pboard settles during the deletion window.
         if !text.isEmpty {
             do { try clipboard.write(text) }
-            catch { return .failed(trigger: snippet.trigger, reason: error.localizedDescription) }
+            catch {
+                restoreSuppressedKey()
+                return .failed(trigger: trigger, reason: error.localizedDescription)
+            }
         }
-        // Post deletion and paste in order on the same event stream, without sleeps between them.
-        for _ in snippet.trigger {
+
+        if plan.preBackspaceMilliseconds > 0 {
+            try? await Task.sleep(for: .milliseconds(plan.preBackspaceMilliseconds))
+            guard canContinue() else {
+                restoreSuppressedKey()
+                return nil
+            }
+        }
+
+        for index in 0..<plan.backspaces {
             postKey(51, down: true)
+            if plan.keyHoldMilliseconds > 0 {
+                try? await Task.sleep(for: .milliseconds(plan.keyHoldMilliseconds))
+            }
             postKey(51, down: false)
+            if index + 1 < plan.backspaces, plan.betweenBackspacesMilliseconds > 0 {
+                try? await Task.sleep(for: .milliseconds(plan.betweenBackspacesMilliseconds))
+            }
         }
+
         if !text.isEmpty {
+            if plan.beforePasteMilliseconds > 0 {
+                try? await Task.sleep(for: .milliseconds(plan.beforePasteMilliseconds))
+            }
+            guard canContinue() else { return nil }
             postKey(9, down: true, flags: .maskCommand)
+            if plan.pasteHoldMilliseconds > 0 {
+                try? await Task.sleep(for: .milliseconds(plan.pasteHoldMilliseconds))
+            }
             postKey(9, down: false, flags: .maskCommand)
         }
+
         lastDispatchMilliseconds = (ProcessInfo.processInfo.systemUptime - matchedAt) * 1000
-        // Keep a brief paste/input ordering margin. Clipboard cleanup has its own
-        // delayed lease and must never extend the time we hold subsequent typing.
-        if !text.isEmpty { try? await Task.sleep(for: .milliseconds(20)) }
+        // Keep a paste/input ordering margin so held typing (e.g. Return) lands after paste commits.
+        if plan.afterPasteMilliseconds > 0 {
+            try? await Task.sleep(for: .milliseconds(plan.afterPasteMilliseconds))
+        }
         lastInputHoldMilliseconds = (ProcessInfo.processInfo.systemUptime - holdStarted) * 1000
-        return .expanded(trigger: snippet.trigger)
+        return .expanded(trigger: trigger)
     }
 
     private func postKey(_ key: CGKeyCode, down: Bool, flags: CGEventFlags = []) {

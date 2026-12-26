@@ -341,3 +341,36 @@ extension ExpansionGateTests {
         #expect(TriggerMatcher.matchSuffix(in: "", snippets: all) == nil)
     }
 }
+
+@Suite struct ExpansionPlanTests {
+    @Test func suppressesFinalKeyAndLeavesBarrierBeforePaste() {
+        let plan = ExpansionPlan(triggerLength: 3, triggeringKeyCharacters: 1, canSuppressTriggeringKey: true, hasReplacement: true)
+        #expect(plan.suppressTriggeringKey)
+        #expect(plan.backspaces == 2)
+        #expect(plan.preBackspaceMilliseconds > 0)
+        #expect(plan.beforePasteMilliseconds >= 50)
+        #expect(plan.afterPasteMilliseconds >= 50)
+    }
+
+    @Test func singleCharTriggerNeedsZeroBackspacesWhenSuppressed() {
+        let plan = ExpansionPlan(triggerLength: 1, triggeringKeyCharacters: 1, canSuppressTriggeringKey: true, hasReplacement: true)
+        #expect(plan.suppressTriggeringKey)
+        #expect(plan.backspaces == 0)
+        #expect(plan.preBackspaceMilliseconds == 0)
+        #expect(plan.beforePasteMilliseconds > 0)
+    }
+
+    @Test func unsuppressedTriggerDeletesFullTriggerLengthWithExtraSettle() {
+        let plan = ExpansionPlan(triggerLength: 3, triggeringKeyCharacters: 1, canSuppressTriggeringKey: false, hasReplacement: true)
+        #expect(!plan.suppressTriggeringKey)
+        #expect(plan.backspaces == 3)
+        #expect(plan.preBackspaceMilliseconds >= 20)
+        #expect(plan.beforePasteMilliseconds >= 50)
+    }
+
+    @Test func emptyReplacementSkipsPasteBarrier() {
+        let plan = ExpansionPlan(triggerLength: 4, triggeringKeyCharacters: 1, canSuppressTriggeringKey: true, hasReplacement: false)
+        #expect(plan.backspaces == 3)
+        #expect(plan.beforePasteMilliseconds == 0)
+    }
+}
