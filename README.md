@@ -2,6 +2,8 @@
 
 SwiftSnips is a native macOS text expander built with SwiftUI and AppKit. It replaces a typed shortcut with text or a formatted date. Matching is case-sensitive and supports Unicode shortcuts, including Arabic.
 
+[![Watch the 46-second SwiftSnips video on YouTube](docs/launch-video.jpg)](https://youtu.be/wLdSZohyewY)
+
 SwiftSnips runs locally. It has no account, cloud sync, network service, third-party package dependency, or shell-command expansion. The editor, library, and keyboard listener are included in this repository.
 
 ## Requirements
